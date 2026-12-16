@@ -1,0 +1,17 @@
+{
+  "name": "Quran Learning",
+  "short_name": "Quran",
+  "description": "Belajar, membaca dan menghafaz al-Quran. Tajwid, makhraj dan hafazan dengan rakaman.",
+  "lang": "ms",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f6f0e4",
+  "theme_color": "#f6f0e4",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "apple-touch-icon.png", "sizes": "180x180", "type": "image/png" }
+  ]
+}
