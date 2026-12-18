@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>Quran Learning 8.0</title>
+<title>Quran Learning 8.1</title>
 <meta name="description" content="Belajar, membaca dan menghafaz al-Quran. Tajwid, makhraj dan hafazan dengan rakaman.">
 <meta name="theme-color" content="#f6f0e4">
 <link rel="canonical" href="https://quran-learning.github.io/Quran-Learning./">
@@ -73,6 +73,7 @@ textarea{resize:vertical}
 .notice{padding:13px;background:var(--note-bg);border-radius:12px;color:var(--note-text);font-size:12px;line-height:1.7;margin:12px 0}
 .list-row{padding:14px 0;border-bottom:1px solid var(--line);font-size:13px;line-height:1.6}
 .empty{color:var(--muted);font-size:13px;padding:20px;text-align:center}
+.reader-page.pg-loading{opacity:.45;pointer-events:none;transition:opacity .2s}
 .seg{display:flex;background:var(--soft);padding:4px;border-radius:12px;gap:4px;margin:12px 0}
 .seg button{flex:1;border:0;background:none;padding:9px 6px;border-radius:9px;font:700 12px 'DM Sans';color:var(--muted);cursor:pointer}
 .seg button.on{background:var(--card);color:var(--accent);box-shadow:0 1px 4px #0002}
@@ -1184,7 +1185,7 @@ html[data-layout=desktop] ::-webkit-scrollbar-thumb:hover{background:rgba(120,11
 </div>
 <div class="pf-stats" id="pfStats"></div>
 <div id="pfBody"></div>
-<div class="pf-foot" id="verTxt">Quran Learning 7.1</div>
+<div class="pf-foot" id="verTxt">Quran Learning 8.1</div>
 </section>
 
 <section class="page" id="progres">
@@ -1289,18 +1290,26 @@ async function apiCacheGet(url){
   return r?await r.json():null;
  }catch(e){return null;}
 }
+const jInflight=new Map();
+/* 8.1: data al-Quran tidak berubah, jadi baca cache dahulu (serta-merta); rangkaian hanya bila tiada.
+   Permintaan URL yang sama (cth. pramuat + buka halaman) dikongsi, bukan diulang. */
 async function jget(url,ms=15000){
- const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);
- try{
-  const r=await fetch(url,{signal:c.signal});
-  if(!r.ok)throw new Error('HTTP '+r.status);
-  apiCachePut(url,r.clone());
-  return await r.json();
- }catch(e){
-  const hit=await apiCacheGet(url);
-  if(hit)return hit;
-  throw e;
- }finally{clearTimeout(t);}
+ const hit=await apiCacheGet(url);
+ if(hit)return hit;
+ if(jInflight.has(url))return jInflight.get(url);
+ const p=(async()=>{
+  const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);
+  try{
+   const r=await fetch(url,{signal:c.signal});
+   if(!r.ok)throw new Error('HTTP '+r.status);
+   apiCachePut(url,r.clone());
+   return await r.json();
+  }finally{clearTimeout(t);}
+ })();
+ jInflight.set(url,p);
+ const done=()=>{if(jInflight.get(url)===p)jInflight.delete(url);};
+ p.then(done,done);
+ return p;
 }
 let toastT;
 function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('show'),2300);}
@@ -1323,7 +1332,7 @@ let currentSurah=readStore('ql5_lastsurah',1);
 let surahs=readStore('ql5_surahs',[]);
 let surahsReady=Promise.resolve();
 const reg=new Map();
-let curModel=null,curTr=new Map(),currentPage=lastPage,loadToken=0,scrollData=null,sheetKey=null;
+let curModel=null,curTr=new Map(),trPending=false,currentPage=lastPage,loadToken=0,scrollData=null,sheetKey=null;
 
 const surahAr=n=>{const s=surahs[n-1];return s&&s.name?s.name:'';};
 const surahArShort=n=>surahAr(n).replace(/^\S+\s+/,'');
@@ -1361,12 +1370,13 @@ function setSetting(k,v,silent){
  if(k==='showTr'){renderCurrent();return;}
  if(k==='layout'){applyLayout();return;}
  if(k==='sens')return;
- if(k==='glyph'){arCache.clear();if(S.mode==='page'&&curModel)loadPage(currentPage,null,true);return;}
+ if(k==='glyph'){arCache.clear();arPend.clear();if(S.mode==='page'&&curModel)loadPage(currentPage,null,true);return;}
 }
 async function changeTranslation(){
  if(S.mode==='page'){
   try{curTr=await getTranslation(currentPage);}catch(e){curTr=new Map();toast('Terjemahan tidak dapat dimuatkan.');}
   if(curModel)curModel.verses.forEach(v=>{const r=reg.get(v.key);if(r)r.tr=curTr.get(v.key)||'';});
+  trPending=false;
   renderPage();
  }else loadSurahScroll(currentSurah);
 }
@@ -1455,23 +1465,52 @@ function stripBasmalah(text){
  if(w.length>=4&&stripMarks(w[0])==='بسم'&&stripMarks(w[1])==='الله')return w.slice(4).join(' ');
  return text;
 }
-const arCache=new Map();let qcomFails=0;
-async function getArabicPage(page){
- if(arCache.has(page))return arCache.get(page);
- let model=null;
- if(qcomFails<2){
-  try{model=await fetchQcomPage(page);}catch(e){qcomFails++;}
- }
- if(!model)model=await fetchCloudPage(page);
+const arCache=new Map(),arPend=new Map();let qcomFails=0,qcomFailT=0;
+/* Tunggu fon paling lama 2.5 saat. Jika lambat, paparkan teks Uthmani biasa dahulu,
+   kemudian tukar kepada fon halaman sebaik ia siap (tidak lagi skrin kosong 12 saat). */
+async function settleFont(model,fontP){
+ const first=await Promise.race([fontP,new Promise(r=>setTimeout(()=>r(null),2500))]);
+ if(first!==null){model.fontOK=first;return;}
  model.fontOK=false;
- if(model.glyph&&S.glyph!==false)model.fontOK=await loadPageFont(page);
- arCache.set(page,model);
- return model;
+ fontP.then(ok=>{
+  if(!ok)return;
+  model.fontOK=true;
+  if(S.mode==='page'&&curModel===model&&currentPage===model.page&&$('mushafLines'))renderPage();
+ });
+}
+/* bg=true: pramuat latar belakang (kegagalan tidak dikira dan tiada paparan ringkas disimpan) */
+function getArabicPage(page,bg){
+ if(arCache.has(page)){
+  const m=arCache.get(page);
+  if(m.glyph&&!m.fontOK&&S.glyph!==false&&!fontState.has(page)){
+   return settleFont(m,loadPageFont(page,bg)).then(()=>m);
+  }
+  return Promise.resolve(m);
+ }
+ if(arPend.has(page))return arPend.get(page);
+ const p=(async()=>{
+  const wantGlyph=S.glyph!==false;
+  const fontP=wantGlyph?loadPageFont(page,bg):null; /* fon bermula serentak dengan data halaman */
+  let model=null;
+  if(qcomFails<2||Date.now()-qcomFailT>45000){
+   try{model=await fetchQcomPage(page);qcomFails=0;}
+   catch(e){qcomFails++;qcomFailT=Date.now();if(bg)throw e;}
+  }
+  if(!model)model=await fetchCloudPage(page);
+  model.fontOK=false;
+  if(model.glyph&&wantGlyph&&fontP)await settleFont(model,fontP);
+  if(!(bg&&model.source==='cloud'))arCache.set(page,model);
+  return model;
+ })();
+ arPend.set(page,p);
+ const done=()=>{if(arPend.get(page)===p)arPend.delete(page);};
+ p.then(done,done);
+ return p;
 }
 async function fetchQcomPage(page){
  let verses=[],p=1,guard=0;
  while(guard++<4){
-  const j=await jget(`${QAPI}/verses/by_page/${page}?words=true&word_fields=code_v1,text_uthmani,line_number&mushaf=2&per_page=50&page=${p}`);
+  const j=await jget(`${QAPI}/verses/by_page/${page}?words=true&word_fields=code_v1,text_uthmani,line_number&mushaf=2&per_page=50&page=${p}`,9000);
   if(!j||!Array.isArray(j.verses))throw new Error('bad');
   verses=verses.concat(j.verses);
   const nx=j.pagination&&j.pagination.next_page;
@@ -1578,13 +1617,17 @@ function renderRows(m){
   return `<div class="flowp">${r.verses.map(v=>`<span class="${vClass(v.key)}" data-g="${v.g}" data-key="${v.key}">${esc(v.ar)}</span> <span class="${vClass(v.key)} aend${doneSet.has(v.key)?' done':''}${bmSet.has(v.key)?' bm':''}${notes[v.key]?' nt':''}" data-g="${v.g}" data-key="${v.key}">${toAr(v.a)}</span>`).join(' ')}</div>`;
  }).join('');
 }
+function trListHtml(m){
+ const none=trPending?'Memuatkan terjemahan…':'Terjemahan tidak tersedia.';
+ return '<div class="tr-list">'+m.verses.map(v=>`<div class="tr-item" data-g="${v.g}" data-key="${v.key}"><b>${v.key}</b>${esc(curTr.get(v.key)||none)}</div>`).join('')+'</div>';
+}
 function renderPage(){
  const m=curModel;if(!m)return;
  const names=[...new Set(m.verses.map(v=>v.s))];
  const label=names.map(surahMs).join(' • ');
  let html=`<div class="reader-topline"><span>${m.juz?"Juz' "+m.juz:''}</span><span class="tl-s">${esc(label)} <b>${esc(surahArShort(names[0]))}</b></span></div><div class="reader-page${Q.on?' is-playing':''}"><div lang="ar" dir="rtl" class="mushaf-lines${m.source==='cloud'?' flowmode':''}${m.fontOK?' glyph':''}" id="mushafLines"${m.fontOK?` style="--qf:'p${m.page}-v1'"`:''}>${renderRows(m)}</div><div class="reader-bottomline"><span>${m.page}</span></div></div><div class="read-row"><span id="readLabel"></span><button id="readBtn" class="secondary" onclick="toggleRead(currentPage)"></button></div>`;
  if(S.showTr){
-  html+='<div class="tr-list">'+m.verses.map(v=>`<div class="tr-item" data-g="${v.g}" data-key="${v.key}"><b>${v.key}</b>${esc(curTr.get(v.key)||'Terjemahan tidak tersedia.')}</div>`).join('')+'</div>';
+  html+=trListHtml(m);
  }
  $('readerContent').innerHTML=html;
  $('readerTitle').textContent=surahMs(m.verses[0]?m.verses[0].s:1);
@@ -1641,22 +1684,69 @@ function fitPage(el){
  });
  if(!el)watchFit(box);
 }
+/* terjemahan dimuat di latar belakang: halaman Arab dipaparkan tanpa menunggunya */
+function lazyTranslation(page,token,model){
+ const refresh=()=>{
+  const el=document.querySelector('#readerContent .tr-list');
+  if(el&&S.showTr)el.outerHTML=trListHtml(model);
+ };
+ getTranslation(page).then(tr=>{
+  if(token!==loadToken||curModel!==model)return;
+  if(trCache.get(S.trEd+'|'+page)!==tr)return; /* edisi ditukar semasa menunggu */
+  curTr=tr;trPending=false;
+  model.verses.forEach(v=>{const r=reg.get(v.key);if(r)r.tr=tr.get(v.key)||'';});
+  refresh();
+ }).catch(()=>{
+  if(token!==loadToken||curModel!==model)return;
+  trPending=false;refresh();
+ });
+}
+/* pramuat: halaman seterusnya, sebelumnya, kemudian dua ke hadapan (kurang jika Penjimat Data / 2G) */
+let pfTok=0;
+function prefetchAround(page){
+ const my=++pfTok;
+ const cn=navigator.connection;
+ const slow=!!(cn&&(cn.saveData||/(^|-)2g$/.test(cn.effectiveType||'')));
+ const order=slow?[page+1]:[page+1,page-1,page+2];
+ const run=async()=>{
+  for(const p of order){
+   if(my!==pfTok||document.hidden)return;
+   if(p<1||p>604)continue;
+   try{
+    await getArabicPage(p,true);
+    if(my!==pfTok)return;
+    if(S.showTr&&!slow)await getTranslation(p).catch(()=>{});
+   }catch(e){}
+  }
+ };
+ const go=()=>{if(my===pfTok)run();};
+ if('requestIdleCallback' in window)requestIdleCallback(go,{timeout:800});else setTimeout(go,120);
+}
 async function loadPage(page,focusKey,noScroll){
  page=Math.min(604,Math.max(1,parseInt(page)||1));
  const token=++loadToken;currentPage=page;
  $('pageNumberLabel').textContent=page+' / 604';
- $('readerContent').innerHTML=`<div class="empty">Memuatkan halaman ${page}...</div>`;
+ /* kekalkan halaman lama (dimalapkan) sementara menunggu, bukan skrin kosong */
+ const rc=$('readerContent'),old=rc.querySelector('.reader-page');
+ if(old&&S.mode==='page')old.classList.add('pg-loading');
+ else rc.innerHTML=`<div class="empty">Memuatkan halaman ${page}...</div>`;
+ let late=false;
  try{
-  await surahsReady;
-  const [model,tr]=await Promise.all([getArabicPage(page),getTranslation(page).catch(()=>new Map())]);
+  await Promise.race([surahsReady,new Promise(r=>setTimeout(()=>{late=true;r();},2500))]);
+  const wasLate=late;
+  const model=await getArabicPage(page);
   if(token!==loadToken)return;
-  curModel=model;curTr=tr;
-  model.verses.forEach(v=>reg.set(v.key,Object.assign({},v,{page:model.page,tr:tr.get(v.key)||''})));
+  const tr=trCache.get(S.trEd+'|'+page);
+  curModel=model;curTr=tr||new Map();trPending=!tr;
+  model.verses.forEach(v=>reg.set(v.key,Object.assign({},v,{page:model.page,tr:curTr.get(v.key)||''})));
   lastPage=page;writeStore('ql5_lastpage',page);
   if(model.verses[0]){currentSurah=model.verses[0].s;writeStore('ql5_lastsurah',currentSurah);}
   renderPage();
   scheduleRead(page);
   afterPageRender(focusKey,noScroll);
+  if(!tr)lazyTranslation(page,token,model);
+  if(wasLate)surahsReady.then(()=>{if(token===loadToken&&curModel===model&&S.mode==='page')renderPage();});
+  prefetchAround(page);
  }catch(e){
   if(token!==loadToken)return;
   $('readerContent').innerHTML=`<div class="notice">Halaman tidak dapat dimuatkan. Sila semak sambungan internet dan cuba semula.</div><button class="action" onclick="loadPage(${page})">Cuba semula</button>`;
@@ -1672,7 +1762,6 @@ function afterPageRender(focusKey,noScroll){
   els.forEach(e=>e.classList.add('flash'));
   if(els[0])els[0].scrollIntoView({block:'center'});
  }else if(!noScroll)window.scrollTo(0,0);
- setTimeout(()=>{if(currentPage<604)getArabicPage(currentPage+1).catch(()=>{});},700);
 }
 function changePage(step){
  if(S.mode!=='page')return;
@@ -2122,11 +2211,13 @@ function deleteHafazan(i){
 /* ===== Fon halaman mushaf (QCF) ===== */
 const QFONT='https://verses.quran.foundation/fonts/quran/hafs/v1/woff2/';
 const cleanGlyph=c=>{c=String(c||'');return /[<>]/.test(c)?'':c;};
-const fontState=new Map();let fontFails=0;
-function loadPageFont(page){
+const fontState=new Map();let fontFails=0,fontFailT=0;
+function loadPageFont(page,bg){
  if(fontState.has(page))return fontState.get(page);
+ if(typeof FontFace==='undefined'||!document.fonts)return Promise.resolve(false);
+ /* selepas 3 kegagalan berturut-turut, rehat 30 saat (bukan dimatikan selamanya) */
+ if(fontFails>=3&&Date.now()-fontFailT<30000)return Promise.resolve(false);
  const p=(async()=>{
-  if(fontFails>=2||typeof FontFace==='undefined'||!document.fonts)return false;
   try{
    const mk=async()=>{
     const url=QFONT+'p'+page+'.woff2';
@@ -2143,8 +2234,9 @@ function loadPageFont(page){
    };
    const ff=await Promise.race([mk(),new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),12000))]);
    document.fonts.add(ff);
+   fontFails=0;
    return true;
-  }catch(e){fontFails++;fontState.delete(page);return false;}
+  }catch(e){fontFails++;fontFailT=Date.now();fontState.delete(page);return false;}
  })();
  fontState.set(page,p);
  return p;
@@ -4450,7 +4542,7 @@ function registerSW(){
 }
 
 /* ===== Halaman Saya (7.0): profil, statistik, keutamaan (bahasa, tema, saiz), pembelajaran, alat, perihal ===== */
-const APP_VER='8.0';
+const APP_VER='8.1';
 const TR_NAMES={'ms.basmeih':'Bahasa Melayu','en.sahih':'English','id.indonesian':'Bahasa Indonesia'};
 function pfRow(ico,title,val,go){
  return `<button class="pf-row" onclick="${go}"><span class="pf-ic">${ic(ico)}</span><span class="pf-t">${title}</span>${val!==''&&val!=null?`<span class="pf-v">${val}</span>`:''}${ic('chev','sm pf-ch')}</button>`;
@@ -5292,6 +5384,7 @@ window.addEventListener('pagehide',clAuto);
 Object.assign(I18N_EN,{'Akaun & segerak awan':'Account & cloud sync','Belum log masuk':'Not signed in','Log masuk':'Signed in','Segerak sekarang':'Sync now','Log keluar':'Sign out','Hantar kod / pautan':'Send code / link','Sahkan kod':'Verify code','Muat naik data peranti ini':'Upload this device data','Muat turun dari awan':'Download from cloud'});
 
 init();
+Object.assign(I18N_EN,{'Memuatkan terjemahan…':'Loading translation…'});
 </script>
 </body>
 </html>
