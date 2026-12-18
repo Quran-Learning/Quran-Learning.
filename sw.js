@@ -1,7 +1,7 @@
 /* Quran Learning - service worker.
    Tugas: simpan fail app (HTML, ikon, manifest) dalam cache supaya app dibuka tanpa internet.
    API al-Quran dan audio TIDAK disentuh di sini (halaman uruskan sendiri). */
-const VER = 'ql-8.0';
+const VER = 'ql-8.1';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './apple-touch-icon.png', './fonts/surah-names.woff2'];
 
 self.addEventListener('install', e => {
@@ -26,10 +26,11 @@ self.addEventListener('fetch', e => {
   const u = new URL(r.url);
   if (u.origin !== location.origin) return;
 
-  /* Halaman utama: cuba rangkaian dahulu (supaya kemas kini cepat sampai), jika gagal guna cache */
+  /* Halaman utama: cuba rangkaian dahulu (supaya kemas kini cepat sampai), jika gagal guna cache.
+     cache:'no-cache' = sentiasa semak dengan pelayan (GitHub Pages cache HTTP ~10 minit), jadi versi baru tidak tertangguh. */
   if (r.mode === 'navigate') {
     e.respondWith(
-      fetch(r).then(res => {
+      fetch(r, { cache: 'no-cache' }).then(res => {
         if (res.ok) { const cp = res.clone(); caches.open(VER).then(c => c.put('./index.html', cp)); }
         return res;
       }).catch(() => caches.match('./index.html').then(m => m || caches.match('./')))
